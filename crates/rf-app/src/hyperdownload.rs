@@ -236,10 +236,15 @@ pub enum Unavailable {
 impl Rpc {
     /// One JSON-RPC call; the secret goes first, as aria2 wants it.
     pub fn call(&self, method: &str, params: Vec<Value>) -> Result<Value, String> {
+        self.call_within(method, params, Duration::from_secs(10))
+    }
+
+    /// [`Rpc::call`] for an answer that takes longer: a video's page is read by yt-dlp, which waits for the site (up to 90 s).
+    pub fn call_within(&self, method: &str, params: Vec<Value>, limit: Duration) -> Result<Value, String> {
         let mut p = vec![json!(format!("token:{}", self.token))];
         p.extend(params);
         let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": p });
-        let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(10))).http_status_as_error(false).build().into();
+        let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(limit)).http_status_as_error(false).build().into();
         let resp = agent
             .post(&format!("http://127.0.0.1:{}/jsonrpc", self.port))
             .header("Content-Type", "application/json")
@@ -272,17 +277,174 @@ pub fn running() -> Option<Rpc> {
 pub fn ask_link(dir: PathBuf, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
     use crate::prompt::{Button, Kind};
     let initial = cx.read_from_clipboard().and_then(|c| c.text()).map(|t| t.trim().to_string()).filter(|t| is_link(t)).unwrap_or_default();
+    let video_dir = dir.clone();
+    let message = format!("{} {}", crate::t!("Dosya bu klasöre indirilir:"), dir.display());
+    let file = Button::new(crate::t!("İndir"), Kind::Primary, move |text, _, cx| {
+        let url = text.unwrap_or_default().trim().to_string();
+        if !is_link(&url) {
+            return Err(crate::t!("Bir http, https ya da magnet bağlantısı yazın").to_string());
+        }
+        download(url, dir.clone(), cx);
+        Ok(())
+    });
+    let buttons = if video_sites_on(cx) {
+        // a video site's page is downloaded as its video when Enter is pressed; any other link as the file it is
+        let page_first = is_video_page(&initial);
+        let video = Button::new(crate::t!("Video olarak…"), if page_first { Kind::Primary } else { Kind::Normal }, move |text, _, cx| {
+            let url = text.unwrap_or_default().trim().to_string();
+            if !is_web_link(&url) {
+                return Err(crate::t!("Bir http ya da https bağlantısı yazın").to_string());
+            }
+            ask_video(url, video_dir.clone(), cx);
+            Ok(())
+        });
+        let mut file = file;
+        if page_first {
+            file.kind = Kind::Normal;
+        }
+        if page_first { vec![video, file, Button::cancel()] } else { vec![file, video, Button::cancel()] }
+    } else {
+        vec![file, Button::cancel()]
+    };
     crate::prompt::show(
         crate::t!("Bağlantıdan indir"),
-        Some(format!("{} {}", crate::t!("Dosya bu klasöre indirilir:"), dir.display())),
+        Some(message),
         Some((initial, "https://… / magnet:?…".to_string())),
-        vec![
-            Button::new(crate::t!("İndir"), Kind::Primary, move |text, _, cx| {
-                let url = text.unwrap_or_default().trim().to_string();
-                if !is_link(&url) {
-                    return Err(crate::t!("Bir http, https ya da magnet bağlantısı yazın").to_string());
+        buttons,
+        window,
+        cx,
+    );
+}
+
+/// Video sites are on (Settings › Add-ons › HyperDownload): links get a "Video" choice.
+fn video_sites_on(cx: &gpui_kit::App) -> bool {
+    cx.global::<crate::settings::Settings>().hd_video
+}
+
+/// An http or https link (a video's page; a magnet is no page).
+fn is_web_link(text: &str) -> bool {
+    let t = text.trim().to_ascii_lowercase();
+    (t.starts_with("http://") || t.starts_with("https://")) && !t.contains(char::is_whitespace)
+}
+
+/// The host of a link, small, without its port or user. Pure.
+fn host_of(url: &str) -> String {
+    let rest = url.trim().split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    host.split(':').next().unwrap_or_default().trim_start_matches("www.").to_ascii_lowercase()
+}
+
+/// A page of a video site that yt-dlp knows well: its "Video" choice comes first. Any other link can still be tried as a video
+/// (yt-dlp knows far more sites than these). Pure.
+pub fn is_video_page(url: &str) -> bool {
+    const SITES: &[&str] = &[
+        "youtube.com", "youtu.be", "vimeo.com", "dailymotion.com", "twitch.tv", "x.com", "twitter.com", "instagram.com", "tiktok.com",
+        "facebook.com", "fb.watch", "reddit.com", "soundcloud.com", "bilibili.com", "bandcamp.com", "streamable.com", "rumble.com",
+        "kick.com", "nicovideo.jp", "odysee.com",
+    ];
+    if !is_web_link(url) {
+        return false;
+    }
+    let host = host_of(url);
+    SITES.iter().any(|s| host == *s || host.ends_with(&format!(".{s}")))
+}
+
+/// Asks HyperDownload what a video's page offers (yt-dlp reads it, some seconds) while a dialog says so, then lets the user pick
+/// its quality, or the sound alone, in [`choose_video`].
+pub fn ask_video(url: String, dir: PathBuf, cx: &mut gpui_kit::App) {
+    use crate::prompt::{Button, Kind};
+    use gpui_kit::AppContext as _;
+    let Some(win) = cx.active_window() else { return };
+    let cancelled = std::rc::Rc::new(std::cell::Cell::new(false));
+    let gone = cancelled.clone();
+    let _ = win.update(cx, |_, window, cx| {
+        crate::prompt::show(
+            crate::t!("Video bilgisi alınıyor…"),
+            Some(url.clone()),
+            None,
+            vec![Button::new(crate::t!("İptal"), Kind::Normal, move |_, _, _| {
+                gone.set(true);
+                Ok(())
+            })],
+            window,
+            cx,
+        );
+    });
+    let asked = url.clone();
+    let info = cx.background_spawn(async move {
+        let rpc = connect().map_err(|e| match e {
+            Unavailable::NotInstalled => crate::t!("HyperDownload kurulu değil: Ayarlar › Eklentiler'den kurabilirsiniz").to_string(),
+            Unavailable::NoAnswer(e) => e,
+        })?;
+        rpc.call_within("hd.videoInfo", vec![json!(asked)], Duration::from_secs(100))
+    });
+    cx.spawn(async move |cx| {
+        let info = info.await;
+        let _ = cx.update(|cx| {
+            if cancelled.get() {
+                return;
+            }
+            let _ = win.update(cx, |_, window, cx| {
+                crate::prompt::close(window, cx);
+                match info {
+                    Ok(info) => choose_video(url, dir, info, window, cx),
+                    Err(e) => crate::prompt::notice(crate::t!("Video indirilemiyor"), e, window, cx),
                 }
-                download(url, dir.clone(), cx);
+            });
+        });
+    })
+    .detach();
+}
+
+/// The choices of a video's page as the dialog shows them: (choice, label). The five highest qualities from 360p up (a page with
+/// none that high: all of them), then the sound alone. Pure.
+fn video_choices(info: &Value) -> Vec<(String, String)> {
+    let list = info.get("choices").and_then(Value::as_array).cloned().unwrap_or_default();
+    let heights: Vec<(String, u64)> = list.iter().filter(|c| c["kind"] == "video").filter_map(|c| Some((c["id"].as_str()?.to_string(), c["height"].as_u64()?))).collect();
+    let tall: Vec<&(String, u64)> = heights.iter().filter(|(_, h)| *h >= 360).collect();
+    let shown: Vec<&(String, u64)> = if tall.is_empty() { heights.iter().collect() } else { tall.into_iter().take(5).collect() };
+    let mut out: Vec<(String, String)> = shown.iter().map(|(id, h)| (id.clone(), format!("{h}p"))).collect();
+    for c in list.iter().filter(|c| c["kind"] == "audio") {
+        match c["id"].as_str() {
+            Some("mp3") => out.push(("mp3".into(), "MP3".into())),
+            Some("audio") => out.push(("audio".into(), crate::t!("Ses").to_string())),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The quality dialog of a video's page: 1080p chosen when the page has it (a 4K file is many times larger), else the highest.
+fn choose_video(url: String, dir: PathBuf, info: Value, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
+    use crate::prompt::{Button, Choice, Kind};
+    let choices = video_choices(&info);
+    if choices.is_empty() {
+        crate::prompt::notice(crate::t!("Video indirilemiyor"), crate::t!("Bu sayfada indirilecek bir video bulunamadı").to_string(), window, cx);
+        return;
+    }
+    let title = info.get("title").and_then(Value::as_str).filter(|t| !t.is_empty()).map(str::to_string).unwrap_or_else(|| label_of(&url));
+    let mut about: Vec<String> = Vec::new();
+    if let Some(site) = info.get("site").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        about.push(site.to_string());
+    }
+    if let Some(d) = info.get("duration").and_then(Value::as_u64) {
+        about.push(if d >= 3600 { format!("{}:{:02}:{:02}", d / 3600, d / 60 % 60, d % 60) } else { format!("{}:{:02}", d / 60, d % 60) });
+    }
+    let message = format!("{}\n{} {}", about.join(" · "), crate::t!("Dosya bu klasöre indirilir:"), dir.display());
+    let selected = std::rc::Rc::new(std::cell::Cell::new(choices.iter().position(|(id, _)| id == "v1080").unwrap_or(0)));
+    let picked = selected.clone();
+    let ids: Vec<String> = choices.iter().map(|(id, _)| id.clone()).collect();
+    let name = title.clone();
+    crate::prompt::show_with(
+        title,
+        Some(message),
+        None,
+        vec![Choice { label: crate::t!("Kalite").into(), options: choices.into_iter().map(|(_, l)| l.into()).collect(), selected }],
+        vec![
+            Button::new(crate::t!("İndir"), Kind::Primary, move |_, _, cx| {
+                let choice = ids.get(picked.get()).cloned().unwrap_or_default();
+                download_source(Source::Video { url: url.clone(), choice, title: name.clone() }, dir.clone(), cx);
                 Ok(())
             }),
             Button::cancel(),
@@ -437,6 +599,8 @@ pub enum Source {
     TorrentFile(PathBuf),
     /// A download HyperDownload already has (one the browser extension handed it), by its GID.
     Follow(String),
+    /// A video site's page, fetched by yt-dlp with one of `hd.videoInfo`'s choices; its title names the card.
+    Video { url: String, choice: String, title: String },
 }
 
 /// Where a finished download came from, kept for the Downloads page's tooltip. A download the browser extension handed over is
@@ -468,20 +632,27 @@ pub fn offer_pasted_link(url: String, dir: PathBuf, cx: &mut gpui_kit::App) {
     use crate::prompt::{Button, Kind};
     let Some(win) = cx.active_window() else { return };
     let _ = win.update(cx, move |_, window, cx| {
-        crate::prompt::show(
-            crate::t!("Bağlantı bu klasöre indirilsin mi?"),
-            Some(url.clone()),
-            None,
-            vec![
-                Button::new(crate::t!("İndir"), Kind::Primary, move |_, _, cx| {
-                    download(url.clone(), dir.clone(), cx);
-                    Ok(())
-                }),
-                Button::cancel(),
-            ],
-            window,
-            cx,
-        );
+        let shown = url.clone();
+        let (video_url, video_dir) = (url.clone(), dir.clone());
+        let file = Button::new(crate::t!("İndir"), Kind::Primary, move |_, _, cx| {
+            download(url.clone(), dir.clone(), cx);
+            Ok(())
+        });
+        let buttons = if video_sites_on(cx) && is_web_link(&video_url) {
+            let page_first = is_video_page(&video_url);
+            let video = Button::new(crate::t!("Video olarak…"), if page_first { Kind::Primary } else { Kind::Normal }, move |_, _, cx| {
+                ask_video(video_url.clone(), video_dir.clone(), cx);
+                Ok(())
+            });
+            let mut file = file;
+            if page_first {
+                file.kind = Kind::Normal;
+            }
+            if page_first { vec![video, file, Button::cancel()] } else { vec![file, video, Button::cancel()] }
+        } else {
+            vec![file, Button::cancel()]
+        };
+        crate::prompt::show(crate::t!("Bağlantı bu klasöre indirilsin mi?"), Some(shown), None, buttons, window, cx);
     });
 }
 
@@ -500,9 +671,10 @@ pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui_kit::App) {
         Source::Link(u) => label_of(u),
         Source::TorrentFile(p) => p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
         Source::Follow(_) => crate::t!("tarayıcıdan").to_string(),
+        Source::Video { title, .. } => title.clone(),
     };
     let url = match &source {
-        Source::Link(u) => u.clone(),
+        Source::Link(u) | Source::Video { url: u, .. } => u.clone(),
         Source::TorrentFile(p) => p.display().to_string(),
         Source::Follow(g) => g.clone(),
     };
@@ -551,6 +723,11 @@ pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui_kit::App) {
             let options = json!({ "dir": dir.display().to_string() });
             let gid = match &source {
                 Source::Link(u) => rpc.call("aria2.addUri", vec![json!([u]), options]),
+                Source::Video { url, choice, .. } => {
+                    let mut options = options;
+                    options["hd-video"] = json!(choice);
+                    rpc.call("aria2.addUri", vec![json!([url]), options])
+                }
                 Source::TorrentFile(p) => {
                     let bytes = std::fs::read(p).map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))?;
                     rpc.call("aria2.addTorrent", vec![json!(base64(&bytes)), json!([]), options])
@@ -579,7 +756,8 @@ pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui_kit::App) {
                 let s = seen(&v);
                 t.bytes.set(s.done, s.total.max(s.done));
                 // the unfinished file's icon in its folder shows how far it is (an HTTP download's, whose size is known)
-                if let Some(p) = s.path.as_ref().filter(|_| s.total > 0 && v.get("hdKind").and_then(Value::as_str) != Some("torrent")) {
+                // (not a video's: yt-dlp names each piece it fetches, and they are not the file that comes)
+                if let Some(p) = s.path.as_ref().filter(|_| s.total > 0 && v.get("hdKind").and_then(Value::as_str) == Some("http")) {
                     mark.set(p, s.done, s.total);
                 }
                 // the card's molten bar (the connections' pieces, or a torrent's piece map)
@@ -705,6 +883,34 @@ mod tests {
     use super::*;
 
     /// A download taken from the browser keeps its address, not its GID; a link or a torrent file keeps what it was started with.
+    #[test]
+    fn a_video_site_is_known_by_its_host_only() {
+        assert!(is_video_page("https://www.youtube.com/watch?v=jNQXAC9IVRw"));
+        assert!(is_video_page("https://youtu.be/jNQXAC9IVRw"));
+        assert!(is_video_page("https://m.youtube.com/watch?v=x"));
+        assert!(is_video_page("https://user@vimeo.com:443/12345"));
+        assert!(!is_video_page("https://example.com/youtube.com/video.mp4"), "the site's name in the path is not the site");
+        assert!(!is_video_page("https://notyoutube.com/x"));
+        assert!(!is_video_page("magnet:?xt=urn:btih:abc"));
+    }
+
+    #[test]
+    fn the_dialog_offers_five_qualities_from_360p_and_the_sound() {
+        let info = json!({ "choices": [
+            { "id": "v2160", "kind": "video", "height": 2160 }, { "id": "v1440", "kind": "video", "height": 1440 },
+            { "id": "v1080", "kind": "video", "height": 1080 }, { "id": "v720", "kind": "video", "height": 720 },
+            { "id": "v480", "kind": "video", "height": 480 }, { "id": "v360", "kind": "video", "height": 360 },
+            { "id": "v240", "kind": "video", "height": 240 },
+            { "id": "mp3", "kind": "audio" }, { "id": "m4a", "kind": "audio" },
+        ]});
+        let ids: Vec<String> = video_choices(&info).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, ["v2160", "v1440", "v1080", "v720", "v480", "mp3"]);
+        let small = json!({ "choices": [{ "id": "v240", "kind": "video", "height": 240 }, { "id": "v144", "kind": "video", "height": 144 }, { "id": "audio", "kind": "audio" }] });
+        let labels: Vec<String> = video_choices(&small).into_iter().map(|(_, l)| l).collect();
+        assert_eq!(labels[..2], ["240p", "144p"], "a page with nothing as high as 360p still offers what it has");
+        assert_eq!(labels.len(), 3);
+    }
+
     #[test]
     fn a_download_from_the_browser_keeps_its_address_not_its_id() {
         let status = json!({ "files": [{ "uris": [{ "uri": "https://example.com/a/photo.jpg", "status": "used" }] }] });

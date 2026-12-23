@@ -845,6 +845,79 @@ fn download_folder_card(p: &Palette, cx: &mut App) -> AnyElement {
     )
 }
 
+/// What the video sites' card says under its text: the tools being fetched, the error that stopped them, or that they are ready.
+/// Set by [`set_video_sites`]'s thread (the card is drawn on the interface thread, which never asks the add-on itself).
+static VIDEO_NOTE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// HyperDownload's video sites (yt-dlp): off by default. Turning it on has the add-on fetch yt-dlp and ffmpeg from their own
+/// releases (checked against the SHA-256 lists published with them); turning it off has it delete them.
+fn video_sites_card(p: &Palette, cx: &mut App) -> AnyElement {
+    let on = cx.global::<crate::settings::Settings>().hd_video;
+    let mut desc = t!("YouTube gibi video sitelerinin sayfalarından görüntüyü ya da yalnızca sesi indirir: bağlantı penceresinde \"Video olarak…\" çıkar. Açınca yt-dlp ve ffmpeg kendi GitHub sürümlerinden indirilir (yaklaşık 110 MB) ve SHA-256 ile doğrulanır; yt-dlp günde bir kez güncellenir. Kapatınca ikisi de silinir.").to_string();
+    if let Some(note) = VIDEO_NOTE.lock().unwrap().clone() {
+        desc.push('\n');
+        desc.push_str(&note);
+    }
+    card(p, L::Video, t!("Video siteleri (yt-dlp)"), Some(desc.as_str()), crate::settings_view::switch("hd-video", p, on, move |_, cx| set_video_sites(!on, cx)))
+}
+
+fn set_video_sites(on: bool, cx: &mut App) {
+    crate::settings::update(cx, |s| s.hd_video = on);
+    *VIDEO_NOTE.lock().unwrap() = on.then(|| t!("yt-dlp ve ffmpeg indiriliyor…").to_string());
+    cx.refresh_windows();
+    // (note, the setting put back off: the tools could not be fetched)
+    let (tx, mut rx) = futures::channel::mpsc::unbounded::<(Option<String>, bool)>();
+    cx.background_spawn(async move {
+        let say = |note: Option<String>, off: bool| {
+            let _ = tx.unbounded_send((note, off));
+        };
+        let rpc = match crate::hyperdownload::connect() {
+            Ok(r) => r,
+            Err(crate::hyperdownload::Unavailable::NotInstalled) => return say(Some(t!("HyperDownload kurulu değil").to_string()), on),
+            Err(crate::hyperdownload::Unavailable::NoAnswer(e)) => return say(Some(e), on),
+        };
+        if !on {
+            match rpc.call("hd.videoRemove", vec![]) {
+                Ok(_) => say(None, false),
+                Err(e) => say(Some(format!("{} {e}", t!("Silinemedi:"))), false),
+            }
+            return;
+        }
+        if let Err(e) = rpc.call("hd.videoSetup", vec![]) {
+            return say(Some(e), true);
+        }
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let Ok(s) = rpc.call("hd.videoTools", vec![]) else { continue };
+            match s["setup"].as_str() {
+                Some("working") => {
+                    let mb = s["bytes"].as_str().and_then(|b| b.parse::<u64>().ok()).unwrap_or(0) / 1_000_000;
+                    say(Some(format!("{} {} · {mb} MB", t!("İndiriliyor:"), s["step"].as_str().unwrap_or_default())), false);
+                }
+                Some("failed") => return say(Some(format!("{} {}", t!("İndirilemedi:"), s["error"].as_str().unwrap_or_default())), true),
+                _ => {
+                    let ffmpeg = if s["ffmpeg"].as_bool() == Some(true) { " · ffmpeg" } else { "" };
+                    return say(Some(format!("{} yt-dlp {}{ffmpeg}", t!("Hazır:"), s["ytdlp"].as_str().unwrap_or_default())), false);
+                }
+            }
+        }
+    })
+    .detach();
+    cx.spawn(async move |cx| {
+        use futures::StreamExt;
+        while let Some((note, off)) = rx.next().await {
+            *VIDEO_NOTE.lock().unwrap() = note;
+            let _ = cx.update(|cx| {
+                if off {
+                    crate::settings::update(cx, |s| s.hd_video = false);
+                }
+                cx.refresh_windows();
+            });
+        }
+    })
+    .detach();
+}
+
 /// The key of an add-on's browser extension in the page's state (what is busy, what went wrong).
 fn extension_key(id: &str) -> String {
     format!("{id}-extension")
@@ -1098,6 +1171,7 @@ fn addon_settings(id: &str, info: Option<&AddonInfo>, p: &Palette, cx: &mut App)
                 Some(t!("Kenar çubuğundaki HyperDownload satırı, sayfayı sekme yerine kendi penceresinde açar")),
                 crate::settings_view::switch("hd-own-window", p, own, move |_, cx| crate::settings::update(cx, |s| s.hd_own_window = !own)),
             ));
+            out.push(video_sites_card(p, cx));
             if let Some(info) = info {
                 out.extend(extension_card(info, p, cx));
             }

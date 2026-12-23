@@ -1873,6 +1873,9 @@ pub struct Settings {
     /// HyperDownload's page opens in its own window, not in a tab (off; Discord, 2026-12-09: "opens hyperdownload in a separate window,
     /// which could then be enabled or disabled as needed").
     pub hd_own_window: bool,
+    /// HyperDownload also takes video sites' pages (YouTube and the many others yt-dlp knows): the add-on fetches yt-dlp and ffmpeg
+    /// from their own releases when this is turned on, and deletes them when it is turned off. Off by default.
+    pub hd_video: bool,
     /// Legacy switch migrated into `sidebar_recycle_place = "list"` on load; kept so older files still read cleanly.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub sidebar_bin_in_list: bool,
@@ -2724,6 +2727,7 @@ impl Default for Settings {
             sidebar_recent: 0,
             hd_pinned_top: false,
             hd_own_window: false,
+            hd_video: false,
             sidebar_bin_in_list: false,
             sidebar_recycle_place: SidebarRecyclePlace::Bottom,
             recycle_pin_position: None,
