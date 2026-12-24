@@ -22,6 +22,8 @@ pub enum Location {
     DiskUsage(PathBuf),
     /// HyperDownload's page: what is downloading and what was downloaded.
     Downloads,
+    /// The RustRack add-on's page: its window, which manages Linux servers.
+    RustRack,
     /// The "What's new" page a window shows once after an update (not saved in a session: it is only ever shown once).
     WhatsNew,
 }
@@ -49,6 +51,8 @@ impl Location {
             }
             // (HyperDownload's page, as a saved session names it)
             "rustyfiles:downloads" => Some(Location::Downloads),
+            // (the RustRack add-on's page, as a saved session names it)
+            "rustyfiles:rustrack" => Some(Location::RustRack),
             // (the Settings page, as a saved session names it)
             "rustyfiles:settings" => Some(Location::Settings),
             _ => None,
@@ -126,7 +130,7 @@ impl Location {
             },
             Location::Search { root, .. } => Some(Location::Path(root.clone())),
             Location::DiskUsage(p) => Some(Location::Path(p.clone())),
-            Location::RecycleBin | Location::Settings | Location::Tag(_) | Location::Library { .. } | Location::Downloads | Location::WhatsNew => {
+            Location::RecycleBin | Location::Settings | Location::Tag(_) | Location::Library { .. } | Location::Downloads | Location::RustRack | Location::WhatsNew => {
                 Some(Location::Home)
             }
             Location::Shell { parsing, .. } => Some(shell_parent(parsing)),
@@ -147,6 +151,7 @@ impl Location {
             Location::Shell { name, .. } => name.clone(),
             Location::DiskUsage(p) => crate::tr::tr("Disk kullanımı — {name}").replace("{name}", &display_name(p)),
             Location::Downloads => "HyperDownload".into(),
+            Location::RustRack => "RustRack".into(),
             Location::WhatsNew => "Yenilikler".into(),
             Location::Path(p) => display_name(p),
         }
